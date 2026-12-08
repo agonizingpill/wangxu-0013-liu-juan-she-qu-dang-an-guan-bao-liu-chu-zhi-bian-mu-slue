@@ -7,6 +7,7 @@ from psycopg.types.json import Jsonb
 
 from core.db import transaction
 from core.errors import DomainError
+from core.jsonutil import json_safe
 from core.readiness import heartbeat
 from domain.tasks import run
 
@@ -34,7 +35,7 @@ def perform_one() -> bool:
 
         try:
             with conn.transaction():
-                result = Jsonb(run(conn, job["kind"], job["payload"]))
+                result = Jsonb(json_safe(run(conn, job["kind"], job["payload"])))
                 conn.execute(
                     "UPDATE jobs SET status='succeeded', result=%s, completed_at=now() WHERE id=%s",
                     (result, job["id"]),

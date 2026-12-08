@@ -28,9 +28,12 @@ def assess(description: str, examples: list[dict]) -> dict:
     probabilities = model.predict_proba(encoded)[0]
     scores = {str(category): float(p) for category, p in zip(model.classes_, probabilities, strict=True)}
     category = max(scores, key=scores.get)
+    feature_names = encoder.get_feature_names_out()
+    matched_tokens = sorted({str(feature_names[index]) for index in encoded.indices})
     return {
         "category": category,
         "confidence": scores[category],
         "scores": scores,
         "matched_terms": int(encoded.nnz),
+        "matched_tokens": matched_tokens,
     }

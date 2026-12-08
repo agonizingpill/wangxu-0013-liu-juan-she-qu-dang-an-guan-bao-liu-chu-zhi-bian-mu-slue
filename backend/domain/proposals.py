@@ -7,6 +7,7 @@ from core.errors import DomainError
 from domain.accessions import lock_series_for_box
 from domain.assessments import find_assessment
 from domain.retention_policy import DispositionState, Retention, check_review, eligible_on
+from domain.triage import ensure_proposal_lanes_allowed
 
 ReviewNote = Annotated[str, StringConstraints(strip_whitespace=True, min_length=8, max_length=400)]
 
@@ -42,6 +43,9 @@ def propose(conn, accession, body, actor):
     if active_proposal(conn, accession):
         raise DomainError(409, "The box already has an active disposition proposal")
     assessment = find_assessment(conn, accession, body.assessment_id)
+    # A disagreement between the Chinese and English lanes must never land
+    # directly in the pending-signature desk; it needs the batch review path.
+    ensure_proposal_lanes_allowed(conn, assessment)
     due = eligible_on(inventory["closed_on"], body.category)
     today = conn.execute("SELECT current_date AS today").fetchone()["today"]
     if due > today:

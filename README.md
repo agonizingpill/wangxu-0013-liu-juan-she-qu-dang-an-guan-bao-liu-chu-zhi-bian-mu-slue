@@ -46,6 +46,17 @@ curl -fsS http://localhost:18432/health
 
 主管与编目员必须是不同身份。同一系列的保留、解除、签署和提议都以系列行维持原子性。任何一箱未到期、受保留令覆盖、非同系列或缺少待签提议时，整张签署拒绝。成功的事务同时写入清单头和所有所列封签。
 
+## 双语分巷与整批分流
+
+入库摘要把中文正文和英文移交单抄在同一栏。评估计算先按文字脚本把摘要拆成 `zh`（中文正文）与 `en`（英文移交单）两条证据巷，各自用同一套已复核样本拟合的 `MultinomialNB` 独立评分，并在 `catalog_assessment_sides` 逐巷留存类别、概率、各类分数、命中词数与命中词；`catalog_assessments` 头仍保存整栏结果，既有提议与签署流程保持不变。
+
+- **两边命中各自留痕**：`POST /boxes/{accession}/assessments` 仍是唯一评估入口，异步任务结果和 `GET /boxes/{accession}/assessments/{assessment_id}` 同时返回 `sides`（列表，中文巷在前）与 `lanes`（按 `zh`/`en` 索引），每巷含 `category`、`confidence`、`scores`、`matched_terms`、`matched_tokens`、`recognizable`、`evidence_status`。
+- **一边没有可识别词须写明缺哪边**：某巷文本为空或与训练词表零命中时，评估头 `missing_sides` 与分流结果 `missing_sides` 直接给出 `zh` 或 `en`，并附中文理由（例如“缺少英文移交单侧可识别词”）。
+- **晚到补件不能替旧建议补齐另一侧**：补件经 `POST /boxes/{accession}/supplements` 登记（`text`、`source_ref`、`lane=auto|zh|en`），可由 `GET /boxes/{accession}/supplements` 核对；补件只进入之后新评估的输入快照（`input_digest` 含补件），旧评估及其逐巷记录永不改写。
+- **规则更新后旧建议不失效**：每个评估和每个分流批次都盖 `rule_version`（当前 `bilingual-triage-v1`），规则参数在 `catalog_rule_versions` 留版本。主管可用 `POST /catalog/rules/versions` 发布新版本（仅影响此后新建批次），`GET /catalog/policy` 查看生效版本；旧评估、旧提议仍可提交并签署。
+- **两边类别不同不得直接进待签**：两条可识别巷类别不一致时，`POST /boxes/{accession}/proposal` 返回 409 并列出两边类别，附复核说明也不能绕过；该盒由分流判为 `category_conflict`，经 `POST /catalog/triage-results/{result_id}/review` 登记 `cleared` 复核结论后才允许提交提议。
+- **名额有限、整批由系统裁决、每盒留结果**：`POST /catalog/triage-batches`（别名 `POST /catalog/triage`）接收 `{accessions?, review_capacity?}` 并入队 `catalog_triage`；省略 `accessions` 时覆盖所有尚未进入签署清单的盒。裁决优先级为类别冲突（0）、缺一边（1）、弱证据（2）、两边一致（3），同级按风险分与编号排序分配名额：名额内为 `manual_review` 并带 `review_slot`；冲突盒名额不足时为 `review_waiting`，依然不得直接待签；其余候选转 `proposal_ready` 并保留 `review_capacity_deferred` 代码。每盒一行 `box_triage_results`，可用 `GET /catalog/triage-batches/{id}`（别名 `GET /catalog/triage/{id}`）、`GET /catalog/triage-batches` 和 `GET /boxes/{accession}/triage` 查阅路由、决策码、中英文理由、缺边、建议类别与两巷证据。
+
 ## 目录结构
 
 ```text
@@ -57,17 +68,24 @@ curl -fsS http://localhost:18432/health
 │   │   ├── config.py        读取数据库、Redis 和应用运行配置
 │   │   ├── auth_routes.py   登录和身份查询接口
 │   │   ├── jobs.py          后台任务入队与状态查询
+│   │   ├── jsonutil.py      任务结果入库 JSONB 前的原生值归一
 │   │   └── queue_worker.py  从 PostgreSQL 取任务，执行后记录结果并更新 Redis 心跳
 │   ├── domain/              档案盒入库、类别建议、保留令与逐盒处置
 │   │   ├── routes.py        业务 API 的路由入口
 │   │   ├── accessions.py    登记档案系列、库位和封签
-│   │   ├── text_model.py    根据样本生成档案类别建议
+│   │   ├── text_model.py    根据样本生成档案类别建议（含命中词）
+│   │   ├── bilingual.py     中英分巷、缺边/冲突裁决与复核名额分配
+│   │   ├── assessments.py   评估入队、整栏与逐巷证据快照
+│   │   ├── supplements.py   晚到补件记录（不回写旧评估）
+│   │   ├── triage.py        整批分流、规则版本与复核结论
+│   │   ├── triage_routes.py 分流批次、逐盒结果与规则版本 API
 │   │   ├── holds.py         登记和检查档案保留令
 │   │   ├── manifests.py     生成处置交接清单并记录逐盒确认
 │   │   ├── tasks.py         为 worker 注册本项目的异步任务
 │   │   └── seed.py          准备业务演示数据
-│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖档案入库、类别学习、保留令和处置凭据
-│   │   └── 001_core.sql     创建账号、审计事件和任务队列表
+│   ├── migrations/          按编号执行的 PostgreSQL 迁移，覆盖档案入库、类别学习、保留令、双语证据与分流
+│   │   ├── 001_core.sql     创建账号、审计事件和任务队列表
+│   │   └── 050_bilingual_triage.sql  逐巷证据、补件、分流批次、每盒结果与规则版本
 │   └── scripts/             演示环境初始化命令
 │       └── seed_demo.py     初始化演示账号并导入业务样例
 ├── gateway/                 Nginx 网关配置
